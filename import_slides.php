@@ -7,26 +7,43 @@ $url = new moodle_url('/local/microlearning/import_slides.php', ['courseid' => $
 $PAGE->set_url($url);
 $PAGE->set_context($context);
 $PAGE->requires->css(new moodle_url('/local/microlearning/workspace.css'));
-$PAGE->set_title('Nhập slide và soạn lời giảng');
-$PAGE->set_heading('Nhập slide và soạn lời giảng');
+$PAGE->set_title('Nhập ghi âm hoặc văn bản');
+$PAGE->set_heading('Nhập ghi âm hoặc văn bản');
 $client = '\\local_microlearning\\services\\speech_client';
 $error = '';
-$config = ['enabled' => false];
-try {
-    $config = $client::request('/v1/documents/config');
-} catch (Exception $e) {
-    $error = 'Dịch vụ đọc tài liệu chưa sẵn sàng. Kiểm tra cấu hình máy chủ.';
-}
+$config = \local_microlearning\services\user_ai_settings::configuration();
 $upload = new \local_microlearning\form\document_form($url, ['courseid' => $courseid]);
 if ($data = $upload->get_data()) {
     try {
-        $name = $upload->get_new_filename('document');
-        $kind = strtolower(pathinfo($name, PATHINFO_EXTENSION));
-        if (!in_array($kind, ['pdf', 'pptx'])) {
-            throw new invalid_parameter_exception('PDF/PPTX required');
+        if ($data->inputmode === 'text') {
+            $name = 'Văn bản';
+            $kind = 'txt';
+            $content = trim($data->inputtext);
+        } else {
+            $name = $upload->get_new_filename('document');
+            $kind = strtolower(pathinfo((string)$name, PATHINFO_EXTENSION));
+            if (!in_array($kind, ['txt', 'mp3', 'wav', 'm4a'])) {
+                throw new invalid_parameter_exception('Chọn TXT, MP3, WAV hoặc M4A.');
+            }
+            $content = $upload->get_file_content('document');
         }
-        $result = $client::request('/v1/documents/extract',
-            ['kind' => $kind, 'content' => base64_encode($upload->get_file_content('document'))]);
+        $isaudio = in_array($kind, ['mp3', 'wav', 'm4a']);
+        if ($isaudio && (empty($data->audioconsent) || empty($config['enabled']))) {
+            throw new invalid_parameter_exception('Cần bật Gemini và đồng ý gửi ghi âm.');
+        }
+        $request = ['kind' => $kind, 'content' => base64_encode($content),
+            'consent' => $isaudio && !empty($data->audioconsent)];
+        $inputkey = hash('sha256', json_encode([$request, $config['revision'] ?? '']));
+        $cached = $SESSION->microlearning_inputcache ?? null;
+        if ($cached && $cached->key === $inputkey && $cached->created > time() - 7200) {
+            $result = $cached->result;
+        } else {
+            $result = $isaudio
+                ? \local_microlearning\services\gemini_client::transcribe($request['content'], $kind, $request['consent'])
+                : $client::request('/v1/documents/extract', $request);
+            $SESSION->microlearning_inputcache = (object)[
+                'key' => $inputkey, 'created' => time(), 'result' => $result];
+        }
         $parts = [];
         foreach ($result['slides'] as $slide) {
             // Prefer authored speaker notes; preserve source text below for teacher inspection.
@@ -34,12 +51,12 @@ if ($data = $upload->get_data()) {
         }
         $SESSION->microlearning_import = (object)[
             'courseid' => $courseid, 'timecreated' => time(),
-            'title' => \core_text::substr(pathinfo($name, PATHINFO_FILENAME), 0, 200),
+            'title' => \core_text::substr(trim($data->inputtitle) ?: pathinfo($name, PATHINFO_FILENAME), 0, 200),
             'script' => implode("\n---\n", $parts), 'source' => $result['slides'], 'warnings' => $result['warnings'],
         ];
         redirect($url);
     } catch (Exception $e) {
-        $error = 'Không đọc được tài liệu. Chỉ nhận PDF/PPTX tối đa 5 MB, 50 slide, không có mật khẩu. Hãy kiểm tra dịch vụ rồi thử lại.';
+        $error = 'Không đọc được nội dung. Kiểm tra lại định dạng/dung lượng file';
     }
 }
 $draft = $SESSION->microlearning_import ?? null;
@@ -62,15 +79,15 @@ if ($draft) {
                 }
                 $slides = [];
                 foreach (preg_split('/^---\s*$/m', trim($data->script)) as $i => $text) {
-                    $slides[] = ['title' => 'Slide ' . ($i + 1), 'text' => trim($text), 'notes' => ''];
+                    $slides[] = ['title' => 'Phần ' . ($i + 1), 'text' => trim($text), 'notes' => ''];
                 }
                 $request = ['slides' => $slides, 'audience' => $data->audience,
                     'objectives' => $data->objectives, 'consent' => true];
-                $cachekey = hash('sha256', json_encode([$request, $config['model'] ?? '']));
+                $cachekey = hash('sha256', json_encode([$request, $config['revision'] ?? '']));
                 if (($draft->aicachekey ?? '') === $cachekey) {
                     $result = $draft->aicacheresult;
                 } else {
-                    $result = $client::request('/v1/documents/explain', $request);
+                    $result = \local_microlearning\services\gemini_client::explain($request);
                     $draft->aicachekey = $cachekey;
                     $draft->aicacheresult = $result;
                 }
@@ -93,7 +110,11 @@ local_microlearning_workspace_start($courseid, 'import_slides');
 if ($error) {
     echo $OUTPUT->notification($error, 'warning');
 }
-local_microlearning_panel_start('Tài liệu bài giảng');
+if (empty($config['enabled'])) {
+    echo html_writer::tag('p', 'Văn bản tạo giọng không cần API key. Để chép ghi âm hoặc soạn lời bằng Gemini, ' .
+        html_writer::link(new moodle_url('/local/microlearning/ai_settings.php', ['courseid' => $courseid]), 'cấu hình API key của bạn') . '.');
+}
+local_microlearning_panel_start('Ghi âm hoặc văn bản');
 $upload->display();
 echo html_writer::end_tag('section');
 if ($review) {

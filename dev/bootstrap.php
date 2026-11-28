@@ -10,7 +10,7 @@ require_once($CFG->dirroot . '/course/lib.php');
 $admin = get_admin();
 \core\session\manager::set_user($admin);
 set_config('speechurl', 'http://speech:8000', 'local_microlearning');
-$env = parse_ini_file('/var/www/html/local/microlearning/engine/.env', false, INI_SCANNER_RAW);
+$env = parse_ini_file(__DIR__ . '/../engine/.env', false, INI_SCANNER_RAW);
 set_config('speechtoken', $env['SPEECH_TOKEN'], 'local_microlearning');
 $course = $DB->get_record('course', ['shortname' => 'MICRO-DEMO']);
 if (!$course) {

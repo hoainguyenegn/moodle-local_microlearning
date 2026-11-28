@@ -13,3 +13,5 @@ engine/.venv/
 .pytest_cache/
 
 dev/.env
+google_docs_export/
+

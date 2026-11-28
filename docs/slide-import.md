@@ -1,3 +1,5 @@
+> Historical PDF/PPTX workflow. The current UI uses text/audio input and personal encrypted Gemini keys configured in Moodle. Do not use the shared-key setup below; see [current setup](audio-text-input.md).
+
 # PDF/PPTX import and optional external AI
 
 Open `/local/microlearning/import_slides.php?courseid=2` in the installed demo,

@@ -39,5 +39,16 @@ function xmldb_local_microlearning_upgrade($oldversion) {
         }
         upgrade_plugin_savepoint(true, 2026110600, 'local', 'microlearning');
     }
+    if ($oldversion < 2026111900) {
+        $dbman = $DB->get_manager();
+        $file = new xmldb_file(__DIR__ . '/install.xml');
+        if (!$file->loadXMLStructure()) { throw new upgrade_exception('local_microlearning', 2026111900); }
+        foreach ($file->getStructure()->getTables() as $table) {
+            if ($table->getName() === 'local_microlearning_aikeys' && !$dbman->table_exists($table)) {
+                $dbman->create_table($table);
+            }
+        }
+        upgrade_plugin_savepoint(true, 2026111900, 'local', 'microlearning');
+    }
     return true;
 }

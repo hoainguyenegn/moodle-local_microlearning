@@ -24,8 +24,8 @@ class narration_service {
             }
             $slides[] = ['title' => 'Slide ' . ($i + 1), 'text' => $text];
         }
-        if (count($slides) > 50 || \core_text::strlen($data->script) > 50000) {
-            throw new \invalid_parameter_exception('Maximum 50 slides / 50000 characters.');
+        if (count($slides) > 120 || \core_text::strlen($data->script) > 50000) {
+            throw new \invalid_parameter_exception('Maximum 120 slides / 50000 characters.');
         }
         $speed = (float)$data->speed;
         $pitch = (float)$data->pitch;
@@ -66,6 +66,30 @@ class narration_service {
             self::queue($id);
             $tx->allow_commit();
             return $id;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    public static function delete(int $courseid, int $id): void {
+        global $DB, $USER;
+        require_login();
+        require_sesskey();
+        $context = \context_course::instance($courseid);
+        require_capability('local/microlearning:uploadmaterial', $context);
+        $lock = \core\lock\lock_config::get_lock_factory('local_microlearning')->get_lock('narration-' . $id, 5);
+        if (!$lock) {
+            throw new \moodle_exception('speechunavailable', 'local_microlearning');
+        }
+        try {
+            $job = $DB->get_record('local_microlearning_narrjobs',
+                ['id' => $id, 'courseid' => $courseid, 'userid' => $USER->id], '*', MUST_EXIST);
+            if ($job->engineid) {
+                speech_client::request('/v1/jobs/' . $job->engineid . '/delete',
+                    ['requestkey' => 'moodle-' . $job->requestkey]);
+            }
+            get_file_storage()->delete_area_files($context->id, 'local_microlearning', 'narration', $id);
+            $DB->delete_records('local_microlearning_narrjobs', ['id' => $id]);
         } finally {
             $lock->release();
         }

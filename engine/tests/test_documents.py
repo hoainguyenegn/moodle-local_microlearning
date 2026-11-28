@@ -2,7 +2,7 @@ import io
 import json
 import zipfile
 import pytest
-from app.documents import extract, explain
+from app.documents import extract
 
 
 def pptx():
@@ -48,30 +48,27 @@ def test_pdf_text_empty_and_encrypted():
         extract(pdf(encrypted=True), 'pdf')
 
 
-def test_no_external_call_without_consent_or_configuration(monkeypatch):
-    def forbidden(*args, **kwargs):
-        pytest.fail('Unexpected external API call')
-    monkeypatch.setattr('urllib.request.urlopen', forbidden)
-    monkeypatch.delenv('GEMINI_API_KEY', raising=False)
-    with pytest.raises(ValueError):
-        explain([], '', '', False)
-    with pytest.raises(ValueError):
-        explain([], '', '', True)
+def test_text_input_and_chunking():
+    from app.documents import text_document
+    assert extract('Xin chào'.encode(), 'txt')['slides'][0]['text'] == 'Xin chào'
+    assert len(text_document('Phần một\n---\nPhần hai')['slides']) == 2
+    assert all(len(s['text']) <= 8000 for s in text_document('a '*6000)['slides'])
+    for text in ('', 'a'*50001, '\x00binary'):
+        with pytest.raises(ValueError):
+            text_document(text)
+    with pytest.raises(UnicodeDecodeError):
+        extract(b'\xff\xff', 'txt')
 
 
-def test_ai_contract_and_cost_limits(monkeypatch):
-    monkeypatch.setenv('GEMINI_API_KEY', 'test-secret')
-    monkeypatch.setenv('GEMINI_MODEL', 'test-model')
-    calls = []
-    class Response(io.BytesIO):
-        pass
-    def respond(request, timeout):
-        calls.append(json.loads(request.data))
-        return Response(json.dumps({'candidates':[{'finishReason':'STOP','content':{'parts':[{'text':json.dumps({'slides':[{'text':'Giải thích được đề xuất.'}],'warnings':['Kiểm tra lại ví dụ.']})}]}}]}).encode())
-    monkeypatch.setattr('urllib.request.urlopen', respond)
-    result = explain([{'title':'Slide 1','text':'Một ý chính','notes':''}], 'Sinh viên', 'Hiểu ý chính', True)
-    assert result['slides'][0]['text']
-    assert 'systemInstruction' in calls[0]
+
+def test_audio_validation_is_local(monkeypatch):
+    from app.documents import validate_audio
+    import base64
+    monkeypatch.setattr('urllib.request.urlopen', lambda *a, **k: pytest.fail('Unexpected network'))
+    class Probe:
+        stdout = b'{"format":{"duration":"10"},"streams":[{"codec_type":"audio"}]}'
+    monkeypatch.setattr('subprocess.run', lambda *a, **k: Probe())
+    assert validate_audio(base64.b64encode(b'test').decode(), 'mp3')['duration'] == 10
+    Probe.stdout = b'{"format":{"duration":"2701"},"streams":[{"codec_type":"audio"}]}'
     with pytest.raises(ValueError):
-        explain([{'title':'x','text':'x'*15001,'notes':''}], '', '', True)
-    assert len(calls) == 1
+        validate_audio(base64.b64encode(b'test').decode(), 'mp3')

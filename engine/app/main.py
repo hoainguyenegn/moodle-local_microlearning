@@ -5,6 +5,8 @@ import hmac
 import json
 import os
 import sqlite3
+import shutil
+import re
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
@@ -14,7 +16,7 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from .pipeline import Pipeline, validate_reference
+from .pipeline import Pipeline, validate_reference, normalize_reference
 
 ROOT = Path(os.environ.get('SPEECH_DATA', './data'))
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -48,6 +50,7 @@ def worker(stop):
         conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")
     while not stop.is_set():
         with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
             row = conn.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
             if row:
                 conn.execute("UPDATE jobs SET status='running' WHERE id=?", (row['id'],))
@@ -58,14 +61,25 @@ def worker(stop):
             with MODEL_LOCK:
                 if PIPE is None:
                     PIPE = Pipeline(ROOT)
-                result = PIPE.run(row['id'], json.loads(row['payload']))
+                def progress(done, total, started):
+                    with db() as conn:
+                        current = conn.execute('SELECT status FROM jobs WHERE id=?', (row['id'],)).fetchone()
+                        if current['status'] == 'deleted':
+                            raise RuntimeError('job_deleted')
+                        conn.execute("UPDATE jobs SET result=? WHERE id=?", (json.dumps({
+                            'done_slides': done, 'total_slides': total,
+                            'elapsed_seconds': round(time.time() - started)}), row['id']))
+                result = PIPE.run(row['id'], json.loads(row['payload']), progress_cb=progress)
             status = 'done'
         except Exception:
             # Do not return model exceptions, source text or filesystem paths to clients.
             result, status = {'error': 'synthesis_failed'}, 'failed'
         with db() as conn:
-            conn.execute('UPDATE jobs SET status=?,result=?,payload=? WHERE id=?',
+            conn.execute("UPDATE jobs SET status=?,result=?,payload=? WHERE id=? AND status != 'deleted'",
                          (status, json.dumps(result), '{}', row['id']))
+            deleted = conn.execute('SELECT status FROM jobs WHERE id=?', (row['id'],)).fetchone()['status'] == 'deleted'
+        if deleted:
+            shutil.rmtree(ROOT / row['id'], ignore_errors=True)
 
 
 @asynccontextmanager
@@ -87,7 +101,7 @@ class LimitBody:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http':
+        if scope['type'] != 'http' or scope.get('path') == '/v1/import-finetune':
             return await self.app(scope, receive, send)
         messages, total = [], 0
         while True:
@@ -95,7 +109,7 @@ class LimitBody:
             if message['type'] == 'http.disconnect':
                 return
             total += len(message.get('body', b''))
-            if total > 8 * 1024 * 1024:
+            if total > (145 if scope.get('path') == '/v1/normalize-reference' else (75 if scope.get('path') == '/v1/documents/validate-audio' else (29 if scope.get('path') == '/v1/documents/extract' else 8))) * 1024 * 1024:
                 await send({'type': 'http.response.start', 'status': 413, 'headers': []})
                 await send({'type': 'http.response.body', 'body': b'request_too_large'})
                 return
@@ -125,7 +139,7 @@ class Slide(BaseModel):
 class Job(BaseModel):
     requestkey: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,100}$')
     owner: int = Field(gt=0)
-    slides: list[Slide] = Field(min_length=1, max_length=50)
+    slides: list[Slide] = Field(min_length=1, max_length=120)
     voice: str = Field(min_length=1, max_length=200)
     speed: float = Field(default=1, ge=0.8, le=1.2)
     pitch: float = Field(default=0, ge=-3, le=3)
@@ -146,6 +160,29 @@ def voices():
             if PIPE is None:
                 PIPE = Pipeline(ROOT)
     return PIPE.voices()
+
+
+class SpeakRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
+    voice: str = Field(default='', max_length=200)
+    speed: float = Field(default=1, ge=0.8, le=1.2)
+    pitch: float = Field(default=0, ge=-3, le=3)
+    reference: str = Field(default='', max_length=7000000)
+
+
+@app.post('/v1/speak', dependencies=[Depends(auth)])
+def speak(req: SpeakRequest):
+    global PIPE
+    try:
+        with MODEL_LOCK:
+            if PIPE is None:
+                PIPE = Pipeline(ROOT)
+            target = PIPE.speak(req.text, req.voice, req.speed, req.pitch, req.reference)
+    except ValueError as error:
+        raise HTTPException(422, str(error))
+    except Exception:
+        raise HTTPException(500, 'synthesis_failed')
+    return FileResponse(target, media_type='audio/wav')
 
 
 @app.post('/v1/jobs', dependencies=[Depends(auth)], status_code=202)
@@ -192,6 +229,27 @@ def status(ident: str):
     return {'id': ident, 'status': row['status'], 'result': json.loads(row['result'])}
 
 
+class DeleteJob(BaseModel):
+    requestkey: str
+
+
+@app.post('/v1/jobs/{ident}/delete', dependencies=[Depends(auth)])
+def delete_job(ident: str, request: DeleteJob):
+    if not re.fullmatch(r'[a-f0-9]{32}', ident):
+        raise HTTPException(404, 'not_found')
+    with db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute('SELECT * FROM jobs WHERE id=?', (ident,)).fetchone()
+        if row is None:
+            return {'deleted': True}
+        if not hmac.compare_digest(row['requestkey'], request.requestkey):
+            raise HTTPException(403, 'forbidden')
+        conn.execute("UPDATE jobs SET status='deleted',payload='{}',result='null' WHERE id=?", (ident,))
+    if row['status'] in ('queued', 'done', 'failed'):
+        shutil.rmtree(ROOT / ident, ignore_errors=True)
+    return {'deleted': True}
+
+
 @app.get('/v1/jobs/{ident}/audio', dependencies=[Depends(auth)])
 def audio(ident: str):
     row = getjob(ident)
@@ -213,9 +271,62 @@ def validate(reference: Reference):
     return {'valid': True}
 
 
+class ReferenceUpload(BaseModel):
+    content: str = Field(max_length=145000000)
+    kind: str = Field(pattern=r'^(wav|mp3|m4a|flac|ogg)$')
+
+
+@app.post('/v1/normalize-reference', dependencies=[Depends(auth)])
+def normalize(upload: ReferenceUpload):
+    try:
+        return {'reference': normalize_reference(upload.content, upload.kind, max_mb=100)}
+    except Exception:
+        raise HTTPException(422, 'invalid_reference_audio')
+
+
+@app.post('/v1/import-finetune', dependencies=[Depends(auth)])
+async def import_finetune(request: Request):
+    global PIPE
+    import tempfile
+    name_b64 = request.headers.get('X-Voice-Name-B64') or ''
+    desc_b64 = request.headers.get('X-Voice-Desc-B64') or ''
+    try:
+        name = base64.b64decode(name_b64).decode('utf-8').strip() if name_b64 else (request.headers.get('X-Voice-Name') or '').strip()
+        desc = base64.b64decode(desc_b64).decode('utf-8').strip() if desc_b64 else (request.headers.get('X-Voice-Desc') or '').strip()
+    except Exception:
+        raise HTTPException(422, 'invalid_voice_headers')
+    if not name or len(name) > 200:
+        raise HTTPException(422, 'invalid_voice_name')
+    with tempfile.NamedTemporaryFile(prefix='ft-', suffix='.zip', delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        total = 0
+        try:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > 500 * 1024 * 1024:
+                    raise HTTPException(413, 'archive_too_large')
+                tmp.write(chunk)
+            tmp.flush()
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    try:
+        with MODEL_LOCK:
+            if PIPE is None:
+                PIPE = Pipeline(ROOT)
+            return PIPE.import_finetune_archive(tmp_path, name, desc or 'Giọng giảng viên đã huấn luyện')
+    except ValueError as error:
+        raise HTTPException(422, str(error))
+    except Exception:
+        raise HTTPException(422, 'invalid_finetune_archive')
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 class DocumentUpload(BaseModel):
-    kind: str = Field(pattern=r'^(pdf|pptx)$')
-    content: str = Field(max_length=7000000)
+    kind: str = Field(pattern=r'^(pdf|pptx|txt)$')
+    content: str = Field(max_length=15000000)
+    consent: bool = False
 
 
 class ExplainSlide(BaseModel):
@@ -233,8 +344,7 @@ class ExplainRequest(BaseModel):
 
 @app.get('/v1/documents/config', dependencies=[Depends(auth)])
 def document_config():
-    from .documents import ai_configuration
-    return ai_configuration()
+    return {'enabled': False, 'provider': 'Configure personal Gemini key in Moodle', 'model': ''}
 
 
 @app.post('/v1/documents/extract', dependencies=[Depends(auth)])
@@ -242,16 +352,26 @@ def extract_document(document: DocumentUpload):
     from .documents import extract_isolated
     try:
         return extract_isolated(document.content, document.kind)
+    except ValueError as error:
+        raise HTTPException(422, str(error))
     except Exception:
-        raise HTTPException(422, 'Không đọc được PDF/PPTX. Tối đa 50 slide, 5 MB; không hỗ trợ tài liệu mã hóa.')
+        raise HTTPException(422, 'Không đọc được nội dung. Kiểm tra định dạng, giới hạn dung lượng hoặc cấu hình Gemini.')
+
+
+class AudioValidation(BaseModel):
+    kind: str = Field(pattern=r'^(mp3|wav|m4a)$')
+    content: str = Field(max_length=70000000)
+
+
+@app.post('/v1/documents/validate-audio', dependencies=[Depends(auth)])
+def validate_audio_document(document: AudioValidation):
+    from .documents import validate_audio
+    try:
+        return validate_audio(document.content, document.kind)
+    except Exception:
+        raise HTTPException(422, 'Audio không hợp lệ. Tối đa 50 MB / 45 phút.')
 
 
 @app.post('/v1/documents/explain', dependencies=[Depends(auth)])
 def explain_document(request: ExplainRequest):
-    from .documents import explain
-    try:
-        return explain([s.model_dump() for s in request.slides], request.audience, request.objectives, request.consent)
-    except ValueError as error:
-        raise HTTPException(422, str(error))
-    except Exception:
-        raise HTTPException(502, 'Không gọi được Gemini. Kiểm tra khóa, tên mô hình, hạn mức và mạng. Không tự động gửi lại.')
+    raise HTTPException(410, 'Use personal Gemini configuration in Moodle.')

@@ -15,7 +15,10 @@ class generate_narration extends \core\task\adhoc_task {
         }
         $temp = null;
         try {
-            $job = $DB->get_record('local_microlearning_narrjobs', ['id' => $id], '*', MUST_EXIST);
+            $job = $DB->get_record('local_microlearning_narrjobs', ['id' => $id]);
+            if (!$job) {
+                return; // User deleted the narration; queued tasks become no-ops.
+            }
             if (in_array($job->status, ['done', 'failed'])) {
                 return;
             }
@@ -72,7 +75,7 @@ class generate_narration extends \core\task\adhoc_task {
             $tx = $DB->start_delegated_transaction();
             $DB->update_record('local_microlearning_narrjobs', $job);
             if (in_array($job->status, ['queued', 'running'])) {
-                narration_service::queue($id, 30);
+                narration_service::queue($id, 10);
             }
             $tx->allow_commit();
         } catch (\Exception $e) {

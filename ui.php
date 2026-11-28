@@ -5,7 +5,7 @@ defined('MOODLE_INTERNAL') || die();
 function local_microlearning_workspace_start(int $courseid, string $active): void {
     echo html_writer::start_div('ml-workspace');
     echo html_writer::start_tag('nav', ['class' => 'ml-tabs', 'aria-label' => 'Bài giảng']);
-    foreach (['import_slides' => 'Nhập tài liệu', 'narration' => 'Tạo lời giảng', 'voices' => 'Giọng của tôi'] as $page => $label) {
+    foreach (['import_content' => 'Nhập slide bài giảng', 'narration' => 'Tạo lời giảng', 'voices' => 'Giọng giảng viên', 'ai_settings' => 'Cấu hình AI'] as $page => $label) {
         $attributes = ['class' => $page === $active ? 'ml-tab is-active' : 'ml-tab'];
         if ($page === $active) {
             $attributes['aria-current'] = 'page';
