@@ -32,6 +32,8 @@ moodle-local_microlearning/
 │   └── import_finetune.py         # Script hỗ trợ nạp gói fine-tune từ CLI
 ├── notebooks/
 │   └── VieNeu_Finetune_Colab.ipynb # Notebook Google Colab để fine-tune giọng giảng viên
+├── scripts/
+│   └── prepare_voice_dataset.py   # Script tự động tải/cắt video và chép lời tạo dataset.zip
 ├── samples/                       # Dữ liệu mẫu để tạo giọng giảng viên custom
 │   ├── sample_voice_20s.mp3       # Mẫu âm thanh 20s để test nhanh trên Moodle
 │   └── dataset_Thay_NHP.zip       # Bộ dataset 68 đoạn + metadata.csv để chạy Colab
@@ -44,7 +46,7 @@ moodle-local_microlearning/
 
 ### 1. Yêu cầu
 - Docker Desktop (hoặc Docker Engine + Docker Compose v2).
-- Mã nguồn Moodle 5.x (ví dụ clone vào thư mục ngang hàng với repo này).
+- Mã nguồn Moodle 5.x (đặt ngang hàng với thư mục repo này).
 
 ### 2. Chuẩn bị mã nguồn và biến môi trường
 
@@ -62,7 +64,7 @@ cp dev/.env.example dev/.env
 cp engine/.env.example engine/.env
 ```
 
-Mở `dev/.env` và `engine/.env`, điền cùng một chuỗi `SPEECH_TOKEN` (tối thiểu 32 ký tự ngẫu nhiên, ví dụ tạo bằng `openssl rand -hex 32`), và chỉnh mật khẩu DB/Admin trong `dev/.env` nếu muốn. Nếu mã nguồn Moodle nằm ở đường dẫn khác `../../moodle`, cập nhật `MOODLE_SRC_DIR` trong `dev/.env`.
+Mở `dev/.env` và `engine/.env`, điền cùng một chuỗi `SPEECH_TOKEN` (tối thiểu 32 ký tự ngẫu nhiên, tạo bằng `openssl rand -hex 32`), và chỉnh mật khẩu DB/Admin trong `dev/.env` nếu muốn. Nếu mã nguồn Moodle nằm ở đường dẫn khác `../../moodle`, cập nhật `MOODLE_SRC_DIR` trong `dev/.env`.
 
 ### 3. Khởi chạy hệ thống lần đầu
 
@@ -70,11 +72,7 @@ Mở `dev/.env` và `engine/.env`, điền cùng một chuỗi `SPEECH_TOKEN` (t
 ./dev/install.sh
 ```
 
-Lệnh này sẽ:
-1. Build và khởi chạy `db` (MySQL 8.4), `web` (PHP 8.3 + Apache), `speech` (FastAPI + VieNeu-TTS) và `cron`.
-2. Cài đặt Moodle tự động và kích hoạt plugin `local_microlearning`.
-
-Những lần sau chỉ cần bật/tắt bằng:
+Lệnh này sẽ tự động build & chạy 4 container (`db`, `web`, `speech`, `cron`), cài đặt Moodle và kích hoạt plugin `local_microlearning`. Những lần sau chỉ cần bật lại bằng:
 
 ```bash
 docker compose -f dev/compose.yaml up -d
@@ -82,23 +80,73 @@ docker compose -f dev/compose.yaml up -d
 
 Truy cập Moodle tại: **http://127.0.0.1:8088** (tài khoản `admin` / mật khẩu `MOODLE_ADMIN_PASSWORD` trong `dev/.env`).
 
-### 4. Cấu hình Gemini API Key (tùy chọn, dùng cho OCR PDF & dịch/biên tập kịch bản)
-1. Đăng nhập Moodle -> vào khóa học -> mở mục **Thuyết minh bài giảng AI** -> tab **Cấu hình AI** (`ai_settings.php`).
+### 4. Cấu hình Gemini API Key (tùy chọn, cho OCR PDF & biên tập kịch bản)
+1. Đăng nhập Moodle -> vào khóa học -> mở **Thuyết minh bài giảng AI** -> tab **Cấu hình AI** (`ai_settings.php`).
 2. Dán Gemini API Key của bạn và chọn model (mặc định `gemini-2.5-flash`).
 
 ---
 
-## Hướng dẫn tạo giọng giảng viên Custom
+## Hướng dẫn tạo giọng giảng viên Custom (chi tiết)
+
+Có 2 cách tạo giọng giảng viên riêng trong plugin:
 
 ### Cách 1: Tạo nhanh trực tiếp trên Moodle (Zero-shot Voice Cloning)
+Phù hợp để test nhanh chỉ với **1 đoạn thu âm ngắn 3–20 giây** (không cần GPU hay Colab):
 1. Vào tab **Giọng giảng viên** (`voices.php`) trong khóa học.
 2. Nhập tên giảng viên (ví dụ `Giọng mẫu`).
-3. Chọn tệp âm thanh mẫu có sẵn trong repo: `samples/sample_voice_20s.mp3` (hoặc file ghi âm `.wav`/`.mp3`/`.m4a` của bạn từ 3 giây đến 60 phút).
+3. Chọn tệp âm thanh mẫu có sẵn `samples/sample_voice_20s.mp3` (hoặc bất kỳ file `.wav`/`.mp3`/`.m4a`/`.flac`/`.ogg` từ 3 giây đến 60 phút — hệ thống tự cắt 20s chuẩn).
 4. Tích xác nhận quyền sử dụng và bấm lưu.
 
-### Cách 2: Fine-tune trên Google Colab để giọng giống thật nhất
-1. Mở [notebooks/VieNeu_Finetune_Colab.ipynb](notebooks/VieNeu_Finetune_Colab.ipynb) trên **Google Colab** (chọn Runtime GPU **L4** hoặc **T4**).
-2. Sửa `VOICE_NAME` ở Ô 1 (ví dụ `"Thầy NHP"`), rồi chọn **Runtime -> Run all**.
-3. Khi Ô 3 hiện nút **Chọn tệp**, tải lên `samples/dataset_Thay_NHP.zip` (hoặc bộ `dataset.zip` của riêng bạn gồm `metadata.csv` và `raw_audio/` với tối thiểu 20 đoạn dài 3–15 giây).
-4. Khi Colab chạy xong và xuất ra tệp **`..._export.zip`**, tải tệp đó về máy.
-5. Vào trang **Giọng giảng viên** (`voices.php`) trên Moodle -> tải tệp `..._export.zip` lên -> hệ thống sẽ tự nạp LoRA adapter và đăng ký giọng vào khóa học.
+---
+
+### Cách 2: Fine-tune chuyên sâu trên Google Colab (giọng giống thật nhất)
+
+#### Bước 1: Lấy video bài giảng và cắt thành bộ `dataset.zip`
+Notebook Colab yêu cầu đầu vào là file `dataset.zip` có cấu trúc:
+```text
+dataset.zip
+├── metadata.csv       # Mỗi dòng: ten_file.wav|lời nói chính xác
+└── raw_audio/         # Tối thiểu 20 đoạn (khuyên dùng 80–200 đoạn), mỗi đoạn dài 3–15 giây
+    ├── seg_0001.wav   # Mono, 24kHz hoặc 48kHz, PCM16
+    └── ...
+```
+
+Bạn có thể dùng ngay bộ có sẵn `samples/dataset_Thay_NHP.zip`, hoặc tự tạo từ **bất kỳ video YouTube / file bài giảng nào** theo 3 bước (hoặc chạy 1 lệnh script có sẵn):
+
+1. **Cài công cụ hỗ trợ (chỉ làm 1 lần):**
+   ```bash
+   python3 -m venv .venv-dataset
+   .venv-dataset/bin/pip install yt-dlp faster-whisper
+   ```
+   *(Cần có `ffmpeg` trên máy; trên macOS có thể cài bằng `brew install ffmpeg` hoặc dùng `ffmpeg` bên trong container `speech`).*
+
+2. **Chạy script tự động tải, cắt theo khoảng lặng và chép lời:**
+   ```bash
+   .venv-dataset/bin/python scripts/prepare_voice_dataset.py \
+     --input "https://www.youtube.com/watch?v=VIDEO_ID" \
+     --start 00:20:00 \
+     --duration 00:25:00 \
+     --max-clips 120 \
+     --out samples/dataset_custom.zip
+   ```
+   - **Cách script hoạt động:**
+     1. *Lấy luồng âm thanh (`yt-dlp` + `ffmpeg`):* Dùng `yt-dlp -g` lấy link stream trực tiếp và truyền `-ss` / `-t` vào `ffmpeg` để chỉ tải đúng đoạn giảng viên nói (tránh tải cả video 2–3 tiếng) rồi chuyển sang WAV mono 24kHz.
+     2. *Cắt đoạn theo khoảng lặng (`ffmpeg silencedetect`):* Tìm các khoảng nghỉ `>= 0.45s` dưới `-32dB`, gom các câu thành từng đoạn sạch dài **4.0–13.5 giây** (nằm trong chuẩn 3–15s của Colab).
+     3. *Chép lời tự động (`faster-whisper`):* Dùng mô hình `small` tiếng Việt để tạo file `metadata.csv` theo đúng định dạng `ten_file.wav|nội dung`, tự lọc bỏ đoạn quá ngắn hoặc trùng lặp.
+   - *(Mẹo tăng độ giống)*: Nếu video có nhiều từ tiếng Anh chuyên ngành (VD: `class`, `method`, `database`), bạn có thể giải nén `dataset_custom.zip`, rà lại `metadata.csv` cho chuẩn chính tả rồi nén lại.
+
+#### Bước 2: Chạy Fine-tune trên Google Colab
+1. Mở [notebooks/VieNeu_Finetune_Colab.ipynb](notebooks/VieNeu_Finetune_Colab.ipynb) trên **Google Colab**, chọn **Runtime -> Change runtime type -> GPU L4 (hoặc T4)**.
+2. Ở **Ô 1 (`# 1. CẤU HÌNH`)**, sửa:
+   - `VOICE_NAME = "Thầy NHP"` (hoặc tên giảng viên bạn muốn)
+   - `GENDER = "male"` (hoặc `"female"`)
+   - Notebook đã đặt sẵn `EPOCHS = 15`, `BATCH_SIZE = 2`, `GRAD_ACCUM = 4`, `LORA_R = 32`, `LORA_ALPHA = 64`, `LEARNING_RATE = "3e-4"` (~100–200 bước cập nhật với 60–120 đoạn, giúp học rõ âm sắc giọng hơn). Nếu gặp lỗi thiếu VRAM (OOM) trên T4, hạ `BATCH_SIZE = 1`, `GRAD_ACCUM = 8`.
+3. Chọn **Runtime -> Run all**.
+4. Khi **Ô 3** hiện nút **Chọn tệp**, tải lên `samples/dataset_Thay_NHP.zip` (hoặc `dataset_custom.zip` bạn vừa tạo).
+5. Chờ Colab chạy xong tất cả các ô và tải về tệp **`teacher_..._export.zip`** (chứa `adapter/`, `merged/voices_v3_turbo.json`, `reference.wav`, `loi_giang.mp3`).
+
+#### Bước 3: Nạp giọng Fine-tune vào Moodle
+1. Vào trang **Giọng giảng viên** (`voices.php`) trong khóa học trên Moodle.
+2. Nhập **Tên giảng viên** -> chọn tệp **`teacher_..._export.zip`** vừa tải từ Colab (lưu ý: chọn file `..._export.zip`, **không** chọn file `dataset_...zip`).
+3. Tích xác nhận quyền sử dụng và bấm lưu. Hệ thống tự động gộp LoRA vào mô hình ONNX trên server và đặt làm giọng mặc định của khóa học.
+4. Vào trang **Thuyết minh (`narration.php`)** hoặc bấm **Đọc bằng giọng giảng viên** ngoài trang khóa học để nghe thử.
